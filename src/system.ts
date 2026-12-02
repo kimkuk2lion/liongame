@@ -1,4 +1,10 @@
 import { GAME_HEIGHT, GAME_WIDTH, MARBLE_SIZE, MOVE_RANDOM } from "./constants";
+import {
+  createInitialMarblePosition,
+  INITIAL_MARBLE_Y,
+} from "./game/initialState";
+import { DEFAULT_MAP_ID, maps, POCKET_DIAMETER, type MapId } from "./game/maps";
+import { obstacleContact } from "./game/obstacles";
 
 type Hole = {
   id: number;
@@ -8,6 +14,7 @@ type Hole = {
 
 type Marble = {
   id: number;
+  playerId?: string;
   x: number;
   y: number;
   lion: boolean;
@@ -16,16 +23,22 @@ type Marble = {
   inHole: boolean;
 };
 
-const HOLES: Hole[] = [
-  { id: 0, x: GAME_WIDTH / 2, y: 950 },
-  { id: 1, x: GAME_WIDTH / 2, y: 700 },
-  { id: 2, x: GAME_WIDTH / 2, y: 400 },
-  { id: 3, x: GAME_WIDTH / 2 + GAME_WIDTH / 3, y: 400 },
-  { id: 4, x: GAME_WIDTH / 2 - GAME_WIDTH / 3, y: 400 },
-  { id: 5, x: GAME_WIDTH / 2, y: 150 },
-];
+export type PlayerMatchStats = {
+  shots: number;
+  holes: number;
+  bonuses: number;
+  eliminations: number;
+  becameLion: boolean;
+};
+
+export function createMatchStats(count: number): PlayerMatchStats[] {
+  return Array.from({ length: count }, () => ({
+    shots: 0, holes: 0, bonuses: 0, eliminations: 0, becameLion: false,
+  }));
+}
 
 type RenderArgs = {
+  stats: readonly PlayerMatchStats[];
   turn: number;
   marbles: Marble[];
   holes: Hole[];
@@ -42,8 +55,35 @@ type RenderArgs = {
 };
 
 type RenderFunction = (args: RenderArgs) => void;
-type State = "wait_move" | "moving";
+export type State = "wait_move" | "moving";
 type BonusStatus = "none" | "earned" | "ready";
+export type InitialHoleState = Hole;
+export type InitialMarbleState = Marble & {
+  velocityX: number;
+  velocityY: number;
+};
+export type SystemInitialState = {
+  stats?: readonly PlayerMatchStats[];
+  turn: number;
+  marbles: InitialMarbleState[];
+  holes: InitialHoleState[];
+  bonusStatus: BonusStatus;
+  bonusShot: {
+    cushionSinceLastHit: boolean;
+    bonusReserved: boolean;
+    bonusShotReady: boolean;
+    bonusShotUsed: boolean;
+  };
+};
+export type SystemSnapshot = SystemInitialState & { state: State; stats: readonly PlayerMatchStats[] };
+export type MoveCallbacks = {
+  onLaunch?: (speed: number) => void;
+  onImpact?: (kind: "glass" | "cushion", speed: number) => void;
+  onSnapshot?: (snapshot: SystemSnapshot) => void;
+  onComplete?: (snapshot: SystemSnapshot) => void;
+  onError?: (error: unknown) => void;
+};
+export type LaunchVelocity = { x: number; y: number; speed: number };
 type BoardBounds = {
   left: number;
   right: number;
@@ -52,24 +92,23 @@ type BoardBounds = {
 };
 
 const MARBLE_RADIUS = MARBLE_SIZE / 2;
-const HOLE_RADIUS = 35 / 2;
-const PHYSICS_STEP = 1 / 120;
+const HOLE_RADIUS = POCKET_DIAMETER / 2;
+export const PHYSICS_HZ = 120;
+export const NETWORK_SNAPSHOT_HZ = 20;
+const PHYSICS_STEP = 1 / PHYSICS_HZ;
 const PHYSICS_INTERVAL = 8;
 const FRICTION = 900;
 const RESTITUTION = 0.82;
-const MAX_LAUNCH_SPEED = 1800;
+export const MAX_LAUNCH_SPEED = 1800;
 const STOP_SPEED = 10;
 const MAX_SIMULATION_STEPS = 720;
-
-function startingMarbleX(id: number, marbleCount: number) {
-  const spacing = 130;
-  return GAME_WIDTH / 2 + (id - (marbleCount - 1) / 2) * spacing;
-}
+const NETWORK_SNAPSHOT_STEP_INTERVAL = Math.round(PHYSICS_HZ / NETWORK_SNAPSHOT_HZ);
 
 export class System {
+  private readonly stats: PlayerMatchStats[];
   private turn: number = 0;
   private marbles: Marble[];
-  private holes: Hole[] = HOLES;
+  private holes: Hole[];
   private state: State = "wait_move";
   private eatenMarbles: RenderArgs["eatenMarbles"] = [];
   private cushionSinceLastHit = false;
@@ -77,29 +116,57 @@ export class System {
   private bonusShotReady = false;
   private bonusShotUsed = false;
   private bonusStatus: BonusStatus = "none";
+  private simulationTimer?: ReturnType<typeof setTimeout>;
+  private simulationId = 0;
   debugInfo: string;
 
   constructor(
     private marbleCount: number,
     private renderFunction: RenderFunction,
-    private boardBounds: BoardBounds
+    private boardBounds: BoardBounds,
+    initialState?: SystemInitialState,
+    private readonly mapId?: MapId
   ) {
-    this.marbles = [];
-    for (let i = 0; i < marbleCount; i += 1) {
-      this.marbles.push({
-        id: i,
-        hole: 0,
-        lion: false,
-        x: startingMarbleX(i, marbleCount),
-        y: 1200,
-        alive: true,
-        inHole: false,
-      });
+    this.stats = initialState?.stats?.map((row) => ({ ...row })) ?? createMatchStats(this.marbleCount);
+    this.holes = (initialState?.holes ?? maps[mapId ?? DEFAULT_MAP_ID].holes).map((hole) => ({ ...hole }));
+    if (initialState) {
+      this.turn = initialState.turn;
+      this.bonusStatus = initialState.bonusStatus;
+      this.cushionSinceLastHit = initialState.bonusShot.cushionSinceLastHit;
+      this.bonusReserved = initialState.bonusShot.bonusReserved;
+      this.bonusShotReady = initialState.bonusShot.bonusShotReady;
+      this.bonusShotUsed = initialState.bonusShot.bonusShotUsed;
+      this.marbles = initialState.marbles.map(
+        ({ id, playerId, x, y, lion, hole, alive, inHole }) => ({
+          id,
+          playerId,
+          x,
+          y,
+          lion,
+          hole,
+          alive,
+          inHole,
+        })
+      );
+    } else {
+      this.marbles = [];
+      for (let i = 0; i < marbleCount; i += 1) {
+        const position = createInitialMarblePosition(i, marbleCount, GAME_WIDTH);
+        this.marbles.push({
+          id: i,
+          hole: 0,
+          lion: false,
+          x: position.x,
+          y: INITIAL_MARBLE_Y,
+          alive: true,
+          inHole: false,
+        });
+      }
     }
     this.debugInfo = `r:${MOVE_RANDOM}`;
   }
 
-  moveMarble(x: number, y: number) {
+  moveMarble(x: number, y: number, callbacks?: MoveCallbacks) {
     x = clamp(x, 10, GAME_WIDTH - 10);
     y = clamp(y, 10, GAME_HEIGHT - 10);
     if (this.state !== "wait_move") {
@@ -114,6 +181,7 @@ export class System {
     if (launchDistance === 0) {
       return;
     }
+    this.stats[marble.id].shots += 1;
     const isBonusShot = this.bonusShotReady;
     if (isBonusShot) {
       this.bonusShotReady = false;
@@ -123,101 +191,166 @@ export class System {
     this.cushionSinceLastHit = false;
     marble.inHole = false;
     this.state = "moving";
-    const launchSpeed = Math.min(launchDistance * 4, MAX_LAUNCH_SPEED);
-    velocityX[marble.id] = (launchX / launchDistance) * launchSpeed;
-    velocityY[marble.id] = (launchY / launchDistance) * launchSpeed;
+    const initialVelocity = calculateLaunchVelocity(marble.x, marble.y, x, y);
+    velocityX[marble.id] = initialVelocity.x;
+    velocityY[marble.id] = initialVelocity.y;
+    callbacks?.onLaunch?.(initialVelocity.speed);
 
+    const simulationId = ++this.simulationId;
     let steps = 0;
     const simulate = () => {
-      steps += 1;
-      const moving = this.marbles.map((ball) => {
-        if (!ball.alive || ball.inHole) {
-          velocityX[ball.id] = 0;
-          velocityY[ball.id] = 0;
-          return false;
-        }
-        return Math.hypot(velocityX[ball.id], velocityY[ball.id]) >= STOP_SPEED;
-      });
-
-      for (const ball of this.marbles) {
-        if (!moving[ball.id]) {
-          continue;
-        }
-        ball.x += velocityX[ball.id] * PHYSICS_STEP;
-        ball.y += velocityY[ball.id] * PHYSICS_STEP;
-
-        this.checkWallCollision(ball, velocityX, velocityY);
-        if (this.checkHoleCollision(ball)) {
-          velocityX[ball.id] = 0;
-          velocityY[ball.id] = 0;
-        }
-      }
-
-      for (let i = 0; i < this.marbles.length; i += 1) {
-        const first = this.marbles[i];
-        if (!first.alive || first.inHole) {
-          continue;
-        }
-        for (let j = i + 1; j < this.marbles.length; j += 1) {
-          const second = this.marbles[j];
-          if (!second.alive || second.inHole) {
-            continue;
-          }
-          this.resolveMarbleCollision(first, second, marble, velocityX, velocityY);
-        }
-      }
-
-      let anyMoving = false;
-      for (const ball of this.marbles) {
-        if (!ball.alive || ball.inHole) {
-          velocityX[ball.id] = 0;
-          velocityY[ball.id] = 0;
-          continue;
-        }
-        const speed = Math.hypot(velocityX[ball.id], velocityY[ball.id]);
-        if (speed > 0) {
-          const reducedSpeed = Math.max(0, speed - FRICTION * PHYSICS_STEP);
-          const scale = reducedSpeed / speed;
-          velocityX[ball.id] *= scale;
-          velocityY[ball.id] *= scale;
-        }
-        if (Math.hypot(velocityX[ball.id], velocityY[ball.id]) < STOP_SPEED) {
-          velocityX[ball.id] = 0;
-          velocityY[ball.id] = 0;
-        } else {
-          anyMoving = true;
-        }
-      }
-
-      if (anyMoving && steps < MAX_SIMULATION_STEPS) {
-        this.render();
-        setTimeout(simulate, PHYSICS_INTERVAL);
+      if (simulationId !== this.simulationId) {
         return;
       }
+      this.simulationTimer = undefined;
+      try {
+        steps += 1;
+        const moving = this.marbles.map((ball) => {
+          if (!ball.alive || ball.inHole) {
+            velocityX[ball.id] = 0;
+            velocityY[ball.id] = 0;
+            return false;
+          }
+          return Math.hypot(velocityX[ball.id], velocityY[ball.id]) >= STOP_SPEED;
+        });
 
-      velocityX.fill(0);
-      velocityY.fill(0);
-      this.state = "wait_move";
-      const survivors = this.marbles.filter((ball) => ball.alive);
-      if (survivors.length <= 1) {
-        this.bonusReserved = false;
-        this.bonusShotReady = false;
-        this.bonusStatus = "none";
-        this.cushionSinceLastHit = false;
-        if (survivors.length === 1) {
-          this.turn = survivors[0].id;
+        for (const ball of this.marbles) {
+          if (!moving[ball.id]) {
+            continue;
+          }
+          const previous = { x: ball.x, y: ball.y };
+          ball.x += velocityX[ball.id] * PHYSICS_STEP;
+          ball.y += velocityY[ball.id] * PHYSICS_STEP;
+
+          this.resolveObstacle(ball, previous, velocityX, velocityY, callbacks?.onImpact);
+          const beforeX = velocityX[ball.id];
+          const beforeY = velocityY[ball.id];
+          this.checkWallCollision(ball, velocityX, velocityY);
+          if (callbacks?.onImpact) {
+            const impact = Math.hypot(
+              beforeX === velocityX[ball.id] ? 0 : beforeX,
+              beforeY === velocityY[ball.id] ? 0 : beforeY
+            );
+            if (impact > 0) callbacks.onImpact("cushion", impact);
+          }
+          if (this.checkHoleCollision(ball)) {
+            velocityX[ball.id] = 0;
+            velocityY[ball.id] = 0;
+          }
         }
-      } else if (this.bonusReserved && marble.alive && !isBonusShot) {
-        this.bonusReserved = false;
-        this.bonusShotReady = true;
-        this.bonusStatus = "ready";
-      } else {
-        this.nextTurn();
-        this.resetBonusState();
+
+        for (let i = 0; i < this.marbles.length; i += 1) {
+          const first = this.marbles[i];
+          if (!first.alive || first.inHole) {
+            continue;
+          }
+          for (let j = i + 1; j < this.marbles.length; j += 1) {
+            const second = this.marbles[j];
+            if (!second.alive || second.inHole) {
+              continue;
+            }
+            this.resolveMarbleCollision(first, second, marble, velocityX, velocityY, callbacks?.onImpact);
+            if (first.alive) this.resolveObstacle(first, first, velocityX, velocityY, callbacks?.onImpact);
+            if (second.alive) this.resolveObstacle(second, second, velocityX, velocityY, callbacks?.onImpact);
+          }
+        }
+
+        let anyMoving = false;
+        for (const ball of this.marbles) {
+          if (!ball.alive || ball.inHole) {
+            velocityX[ball.id] = 0;
+            velocityY[ball.id] = 0;
+            continue;
+          }
+          const speed = Math.hypot(velocityX[ball.id], velocityY[ball.id]);
+          if (speed > 0) {
+            const reducedSpeed = Math.max(0, speed - FRICTION * PHYSICS_STEP);
+            const scale = reducedSpeed / speed;
+            velocityX[ball.id] *= scale;
+            velocityY[ball.id] *= scale;
+          }
+          if (Math.hypot(velocityX[ball.id], velocityY[ball.id]) < STOP_SPEED) {
+            velocityX[ball.id] = 0;
+            velocityY[ball.id] = 0;
+          } else {
+            anyMoving = true;
+          }
+        }
+
+        if (anyMoving && steps < MAX_SIMULATION_STEPS) {
+          this.render();
+          if (steps % NETWORK_SNAPSHOT_STEP_INTERVAL === 0) {
+            callbacks?.onSnapshot?.(this.snapshot(velocityX, velocityY));
+          }
+          this.simulationTimer = setTimeout(simulate, PHYSICS_INTERVAL);
+          return;
+        }
+
+        velocityX.fill(0);
+        velocityY.fill(0);
+        this.state = "wait_move";
+        const survivors = this.marbles.filter((ball) => ball.alive);
+        if (survivors.length <= 1) {
+          this.bonusReserved = false;
+          this.bonusShotReady = false;
+          this.bonusStatus = "none";
+          this.cushionSinceLastHit = false;
+          if (survivors.length === 1) {
+            this.turn = survivors[0].id;
+          }
+        } else if (this.bonusReserved && marble.alive && !isBonusShot) {
+          this.bonusReserved = false;
+          this.bonusShotReady = true;
+          this.bonusStatus = "ready";
+        } else {
+          this.nextTurn();
+          this.resetBonusState();
+        }
+        this.render();
+        callbacks?.onComplete?.(this.snapshot());
+      } catch (error) {
+        this.simulationTimer = undefined;
+        this.state = "wait_move";
+        velocityX.fill(0);
+        velocityY.fill(0);
+        if (callbacks?.onError) {
+          callbacks.onError(error);
+          return;
+        }
+        throw error;
       }
-      this.render();
     };
     simulate();
+  }
+
+  cancelSimulation() {
+    this.simulationId += 1;
+    if (this.simulationTimer !== undefined) {
+      clearTimeout(this.simulationTimer);
+      this.simulationTimer = undefined;
+    }
+    this.state = "wait_move";
+  }
+
+  private snapshot(velocityX?: number[], velocityY?: number[]): SystemSnapshot {
+    return {
+      stats: this.stats.map((row) => ({ ...row })),
+      turn: this.turn,
+      marbles: this.marbles.map((marble) => ({
+        ...marble,
+        velocityX: velocityX?.[marble.id] ?? 0,
+        velocityY: velocityY?.[marble.id] ?? 0,
+      })),
+      holes: this.holes.map((hole) => ({ ...hole })),
+      bonusStatus: this.bonusStatus,
+      bonusShot: {
+        cushionSinceLastHit: this.cushionSinceLastHit,
+        bonusReserved: this.bonusReserved,
+        bonusShotReady: this.bonusShotReady,
+        bonusShotUsed: this.bonusShotUsed,
+      },
+      state: this.state,
+    };
   }
 
   private nextTurn() {
@@ -237,6 +370,27 @@ export class System {
     this.bonusShotReady = false;
     this.bonusShotUsed = false;
     this.bonusStatus = "none";
+  }
+
+  private resolveObstacle(
+    marble: Marble, previous: { x: number; y: number }, vx: number[], vy: number[], onImpact?: MoveCallbacks["onImpact"]
+  ) {
+    if (!this.mapId) return;
+    let contact: ReturnType<typeof obstacleContact>;
+    for (const obstacle of maps[this.mapId].obstacles) {
+      const hit = obstacleContact(obstacle, previous, marble, MARBLE_RADIUS);
+      if (hit && (!contact || hit.time < contact.time)) contact = hit;
+    }
+    if (!contact) return;
+    const { nx, ny } = contact;
+    marble.x = contact.x + nx * 1e-6;
+    marble.y = contact.y + ny * 1e-6;
+    const alongNormal = vx[marble.id] * nx + vy[marble.id] * ny;
+    if (alongNormal >= 0) return;
+    vx[marble.id] -= (1 + RESTITUTION) * alongNormal * nx;
+    vy[marble.id] -= (1 + RESTITUTION) * alongNormal * ny;
+    // Reuse the impact sound. Only the outer-wall check grants cushion bonus eligibility.
+    onImpact?.("cushion", -alongNormal);
   }
 
   private checkWallCollision(marble: Marble, velocityX: number[], velocityY: number[]) {
@@ -299,7 +453,8 @@ export class System {
     second: Marble,
     activeMarble: Marble,
     velocityX: number[],
-    velocityY: number[]
+    velocityY: number[],
+    onImpact?: MoveCallbacks["onImpact"]
   ) {
     let dx = second.x - first.x;
     let dy = second.y - first.y;
@@ -329,11 +484,13 @@ export class System {
       if (this.cushionSinceLastHit && !this.bonusShotUsed && !this.bonusReserved) {
         this.bonusReserved = true;
         this.bonusStatus = "earned";
+        this.stats[activeMarble.id].bonuses += 1;
       }
       this.cushionSinceLastHit = false;
     }
 
     if (first.id === activeMarble.id && first.lion) {
+      this.stats[first.id].eliminations += 1;
       this.eatenMarbles.push({
         eaterId: first.id,
         eatenId: second.id,
@@ -351,6 +508,7 @@ export class System {
       return;
     }
     if (second.id === activeMarble.id && second.lion) {
+      this.stats[second.id].eliminations += 1;
       this.eatenMarbles.push({
         eaterId: second.id,
         eatenId: first.id,
@@ -368,6 +526,7 @@ export class System {
       return;
     }
     if (first.id === activeMarble.id && second.lion) {
+      this.stats[second.id].eliminations += 1;
       first.alive = false;
       first.inHole = false;
       velocityX[first.id] = 0;
@@ -375,6 +534,7 @@ export class System {
       return;
     }
     if (second.id === activeMarble.id && first.lion) {
+      this.stats[first.id].eliminations += 1;
       second.alive = false;
       second.inHole = false;
       velocityX[second.id] = 0;
@@ -394,6 +554,7 @@ export class System {
       velocityY[first.id] -= impulse * normalY;
       velocityX[second.id] += impulse * normalX;
       velocityY[second.id] += impulse * normalY;
+      onImpact?.("glass", -relativeVelocity);
     }
   }
 
@@ -403,8 +564,10 @@ export class System {
     marble.x = targetHole.x;
     marble.y = targetHole.y;
     marble.hole += 1;
+    this.stats[marble.id].holes += 1;
     if (marble.hole === this.holes.length) {
       marble.lion = true;
+      this.stats[marble.id].becameLion = true;
     }
   }
 
@@ -416,6 +579,7 @@ export class System {
       state: this.state,
       bonusStatus: this.bonusStatus,
       eatenMarbles: this.eatenMarbles,
+      stats: this.stats,
     });
     this.eatenMarbles = [];
   }
@@ -434,4 +598,24 @@ function clamp(v: number, min: number, max: number) {
     return max;
   }
   return v;
+}
+
+export function calculateLaunchVelocity(
+  startX: number,
+  startY: number,
+  targetX: number,
+  targetY: number
+): LaunchVelocity {
+  const launchX = clamp(targetX, 10, GAME_WIDTH - 10) - startX;
+  const launchY = clamp(targetY, 10, GAME_HEIGHT - 10) - startY;
+  const launchDistance = Math.hypot(launchX, launchY);
+  if (launchDistance === 0) {
+    return { x: 0, y: 0, speed: 0 };
+  }
+  const speed = Math.min(launchDistance * 4, MAX_LAUNCH_SPEED);
+  return {
+    x: (launchX / launchDistance) * speed,
+    y: (launchY / launchDistance) * speed,
+    speed,
+  };
 }

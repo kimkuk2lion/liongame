@@ -1,0 +1,12 @@
+{
+  "marbleY": 1200,
+  "marbleSpacing": 130,
+  "holes": [
+    { "id": 0, "xOffsetThirds": 0, "y": 950 },
+    { "id": 1, "xOffsetThirds": 0, "y": 700 },
+    { "id": 2, "xOffsetThirds": 0, "y": 400 },
+    { "id": 3, "xOffsetThirds": 1, "y": 400 },
+    { "id": 4, "xOffsetThirds": -1, "y": 400 },
+    { "id": 5, "xOffsetThirds": 0, "y": 150 }
+  ]
+}

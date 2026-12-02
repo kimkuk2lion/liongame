@@ -10,14 +10,23 @@
   "licenseUrl": "http://www.opensource.org/licenses/mit-license.php",
   "scripts": {
     "dev": "vite --config vite/config.dev.mjs --host",
-    "build": "vite build --config vite/config.prod.mjs"
+    "build": "vite build --config vite/config.prod.mjs",
+    "build:server": "tsc --project server/tsconfig.json",
+    "test:client-render": "node scripts/verify-client-rendering.cjs",
+    "test:physics-cushion": "node scripts/verify-physics-cushion.cjs",
+    "test:online-bonus-turn": "node scripts/verify-online-bonus-turn.cjs",
+    "test:room-reconnect": "node scripts/verify-room-reconnect.cjs",
+    "server": "npm run build:server && node server/server.js"
   },
   "devDependencies": {
+    "playwright": "^1.65.1",
     "typescript": "~5.7.2",
     "vite": "^6.3.1"
   },
   "dependencies": {
     "phaser": "^3.90.0",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
     "terser": "^5.39.0"
   }
 }
